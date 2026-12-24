@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: manga-translator
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: AI_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: AI_BASE_URL
+        value: https://openrouter.ai/api/v1
+      - key: AI_MODEL
+        value: google/gemini-3.8-flash

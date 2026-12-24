@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Manga Translator</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <span class="logo">訳</span>
+    <strong>Manga Translator</strong>
+    <button id="lock" class="ghost" hidden>Lock</button>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>Read any manga in <em>your</em> language</h1>
+      <p>Drop up to 30 pages. The text is detected, translated and lettered back onto the page.</p>
+      <p id="warning" class="err" hidden></p>
+    </section>
+
+    <section class="panel">
+      <div class="options">
+        <label>From <select id="source"></select></label>
+        <label>To <select id="language"></select></label>
+        <label class="wide">Names and notes (optional)
+          <input id="notes" maxlength="2000" placeholder="e.g. ルフィ = Luffy, casual tone">
+        </label>
+      </div>
+      <div id="drop" tabindex="0" role="button">
+        <b>Drop your pages here</b>
+        <span>or click to choose · JPG, PNG, WEBP · 8 MB each · 30 max</span>
+        <input id="file" type="file" accept="image/jpeg,image/png,image/webp" multiple hidden>
+      </div>
+      <div class="actions">
+        <button id="go" class="primary" disabled>Translate all</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="zip" disabled>Download ZIP</button>
+        <button id="clear" class="ghost">Clear</button>
+        <span id="count">0 / 30 pages</span>
+      </div>
+      <progress id="progress" value="0" max="1" hidden></progress>
+      <p id="message" class="err"></p>
+    </section>
+
+    <section id="pages"></section>
+  </main>
+
+  <dialog id="viewer">
+    <div class="bar">
+      <button id="prev">‹</button>
+      <strong id="title"></strong>
+      <button id="next">›</button>
+      <button id="close" class="ghost">Close</button>
+    </div>
+    <div class="view">
+      <div class="compare">
+        <canvas id="after"></canvas>
+        <canvas id="before"></canvas>
+      </div>
+      <aside>
+        <label>Original ◂ compare ▸ <input id="slider" type="range" min="0" max="100" value="0"></label>
+        <div class="actions">
+          <button id="redo">Translate again</button>
+          <button id="save">Download</button>
+          <button id="remove" class="ghost">Remove page</button>
+        </div>
+        <p id="info"></p>
+        <div id="edits"></div>
+      </aside>
+    </div>
+  </dialog>
+
+  <dialog id="login">
+    <form id="loginForm">
+      <h2>Enter password</h2>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <p id="loginError" class="err"></p>
+      <button class="primary">Unlock</button>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>

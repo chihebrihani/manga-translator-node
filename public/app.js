@@ -1,6 +1,6 @@
 const MAX = 30, MAX_BYTES = 8 * 1024 * 1024;
 const $ = (id) => document.getElementById(id);
-let pages = [], abort = null, current = null, needsPassword = false;
+let pages = [], abort = null, current = null, needsPassword = false, parallel = 5;
 
 const session = {
   get() { try { return sessionStorage.getItem("pw") || ""; } catch { return this.value || ""; } },
@@ -14,6 +14,7 @@ async function start() {
   config.languages.forEach((l) => $("language").add(new Option(l)));
   config.sources.forEach((l) => $("source").add(new Option(l === "Auto" ? "Auto detect" : l, l)));
   needsPassword = config.needsPassword;
+  parallel = config.concurrency;
   if (!config.ready) { $("warning").hidden = false; $("warning").textContent = "Server not set up: add AI_API_KEY and APP_PASSWORD in your host's environment settings."; }
   $("lock").hidden = !needsPassword;
   if (needsPassword && !session.get()) $("login").showModal();
@@ -90,13 +91,29 @@ function refresh() {
 
 /* ---------- translating ---------- */
 function toDataURL(img) {
-  const s = Math.min(1, 2000 / Math.max(img.width, img.height));
+  // Long edge 1600px, but keep tall webtoon strips at least 900px wide so text stays readable.
+  const s = Math.min(1, Math.max(1600 / Math.max(img.width, img.height), 900 / img.width));
   const c = document.createElement("canvas");
   c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
   const x = c.getContext("2d");
   x.fillStyle = "#fff"; x.fillRect(0, 0, c.width, c.height);
   x.drawImage(img, 0, 0, c.width, c.height);
-  return c.toDataURL("image/jpeg", 0.92);
+  return c.toDataURL("image/jpeg", 0.85);
+}
+
+// Retries while the server is restarting or waking up (network error, or a non-JSON 502/503/504).
+async function post(body, signal) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch("/api/translate", { method: "POST", headers: headers(), signal, body });
+      const data = await res.json().catch(() => null);
+      if (data) return { res, data };
+      if (attempt >= 4 || ![502, 503, 504].includes(res.status)) return { res, data: { error: `Server error ${res.status}` } };
+    } catch (e) {
+      if (signal.aborted || attempt >= 4) throw e;
+    }
+    await new Promise((ok) => setTimeout(ok, 5000 * attempt));
+  }
 }
 
 async function run(list, fresh = false) {
@@ -116,9 +133,7 @@ async function run(list, fresh = false) {
       const p = queue.shift();
       update(p, "Translating…");
       try {
-        const res = await fetch("/api/translate", { method: "POST", headers: headers(), signal,
-          body: JSON.stringify({ ...options, image: toDataURL(p.img) }) });
-        const data = await res.json().catch(() => ({ error: `Server error ${res.status}` }));
+        const { res, data } = await post(JSON.stringify({ ...options, image: toDataURL(p.img) }), signal);
         if (res.status === 401) { session.set(""); abort.abort(); $("login").showModal(); }
         if (!res.ok) throw new Error(data.error);
         p.blocks = data.blocks; p.language = options.language;
@@ -130,7 +145,7 @@ async function run(list, fresh = false) {
       $("progress").value = ++done;
     }
   }
-  await Promise.all([worker(), worker(), worker()]);
+  await Promise.all(Array.from({ length: parallel }, worker));
   queue.forEach((p) => update(p, "Stopped"));
   abort = null;
   $("progress").hidden = true;

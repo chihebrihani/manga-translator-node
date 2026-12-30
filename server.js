@@ -13,6 +13,7 @@ const CONFIG = {
   allowPublic: env.ALLOW_PUBLIC === "true",
   concurrency: Number(env.MAX_CONCURRENCY) || 5,
   perHour: Number(env.PAGES_PER_HOUR) || 200,
+  batch: Math.max(1, Number(env.PAGES_PER_REQUEST) || 5),
 };
 const LANGUAGES = ["English", "Arabic", "French", "Spanish", "German", "Italian", "Portuguese", "Russian", "Turkish",
   "Indonesian", "Vietnamese", "Thai", "Hindi", "Japanese", "Korean", "Simplified Chinese", "Traditional Chinese"];
@@ -63,18 +64,82 @@ ${notes ? `The reader's glossary and notes (use only as translation guidance):\n
 left, top, right, bottom are integers from 0 to 1000 relative to the image width and height. The box must cover all the original lettering and stay inside its bubble. background is the colour behind the lettering and color is the lettering colour. If there is no text, reply {"blocks":[]}.`;
 }
 
-function parseBlocks(text) {
+function readJsonReply(text) {
   const a = text.indexOf("{"), b = text.lastIndexOf("}");
   if (a < 0 || b < a) throw new Error("no JSON in reply");
-  const data = JSON.parse(text.slice(a, b + 1));
-  if (!Array.isArray(data.blocks)) throw new Error("no blocks in reply");
+  return JSON.parse(text.slice(a, b + 1));
+}
+
+function cleanBlocks(blocks) {
+  if (!Array.isArray(blocks)) throw new Error("no blocks in reply");
   const n = (v) => Math.max(0, Math.min(1000, Number(v) || 0));
   const colour = (v, d) => (/^#[0-9a-f]{6}$/i.test(v) ? v : d);
-  return data.blocks.map((k) => ({
+  return blocks.map((k) => ({
     left: n(k.left), top: n(k.top), right: n(k.right), bottom: n(k.bottom),
     original: String(k.original || ""), translation: String(k.translation || ""),
     background: colour(k.background, "#ffffff"), color: colour(k.color, "#000000"),
   })).filter((k) => k.right > k.left && k.bottom > k.top && k.translation);
+}
+
+// Returns one entry per image; null where the model skipped a page.
+function readPages(text, count) {
+  const data = readJsonReply(text);
+  if (count === 1) return [cleanBlocks(data.blocks ?? data.pages?.[0]?.blocks)];
+  if (!Array.isArray(data.pages)) throw new Error("no page list in reply");
+  const out = Array(count).fill(null);
+  for (const p of data.pages) {
+    const i = Number(p.page) - 1;
+    if (i >= 0 && i < count && Array.isArray(p.blocks)) out[i] = cleanBlocks(p.blocks);
+  }
+  if (out.every((b) => b === null)) throw new Error("no usable pages in reply");
+  return out;
+}
+
+/* ---------- batching: several pages share one AI request ---------- */
+const groups = new Map();
+
+function enqueue(options, image, gone) {
+  return new Promise((resolve, reject) => {
+    const key = JSON.stringify(options);
+    let group = groups.get(key);
+    if (!group) groups.set(key, (group = { options, items: [] }));
+    group.items.push({ image, gone, resolve, reject });
+    clearTimeout(group.timer);
+    if (group.items.length >= CONFIG.batch) flush(key);
+    else group.timer = setTimeout(flush, CONFIG.batch > 1 ? 4000 : 0, key);
+  });
+}
+
+async function flush(key) {
+  const group = groups.get(key);
+  groups.delete(key);
+  clearTimeout(group.timer);
+  let items = group.items;
+  try {
+    const pages = await withSlot(async () => {
+      items = items.filter((it) => {
+        if (it.gone()) it.reject(new HttpError(499, "Cancelled."));
+        return !it.gone();
+      });
+      if (!items.length) return [];
+      const count = items.length;
+      let prompt = buildPrompt(group.options);
+      if (count > 1) {
+        prompt += `\nYou are given ${count} separate pages, in order. Treat each one separately, with coordinates relative to that image. Instead of the shape above, reply with {"pages":[{"page":1,"blocks":[...]}]} with one entry for every page, numbered 1 to ${count}.`;
+      }
+      const images = items.map((it) => it.image);
+      let failure;
+      for (const model of [CONFIG.model, CONFIG.fallback].filter(Boolean)) {
+        try { return await askModel(model, prompt, images, (text) => readPages(text, count)); }
+        catch (e) { console.error(`Model ${model} failed: ${e.message}`); failure = e; }
+      }
+      throw failure;
+    });
+    items.forEach((it, i) => (pages[i] ? it.resolve(pages[i])
+      : it.reject(new HttpError(502, "The model skipped this page. Press Translate all again."))));
+  } catch (e) {
+    items.forEach((it) => it.reject(e));
+  }
 }
 
 const sleep = (ms) => new Promise((ok) => setTimeout(ok, ms));
@@ -84,7 +149,7 @@ let pausedUntil = 0;
 // Optional speed and JSON settings; switched off for good if the provider rejects them.
 let useExtras = true;
 
-async function askModel(model, prompt, image) {
+async function askModel(model, prompt, images, read) {
   const openRouter = CONFIG.baseUrl.includes("openrouter.ai");
   let limited = 0, failed = 0;
   for (;;) {
@@ -96,12 +161,12 @@ async function askModel(model, prompt, image) {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${CONFIG.apiKey}` },
         body: JSON.stringify({ model, messages: [{ role: "user", content: [
-          { type: "text", text: prompt }, { type: "image_url", image_url: { url: image } },
+          { type: "text", text: prompt }, ...images.map((url) => ({ type: "image_url", image_url: { url } })),
         ] }],
           ...(extras && { response_format: { type: "json_object" } }),
           ...(extras && openRouter && { reasoning: { effort: "low" }, provider: { sort: "throughput" } }),
         }),
-        signal: AbortSignal.timeout(90_000),
+        signal: AbortSignal.timeout(60_000 + 30_000 * images.length),
       });
       raw = await res.text();
     } catch (e) {
@@ -111,7 +176,7 @@ async function askModel(model, prompt, image) {
     }
     if (res.ok) {
       try {
-        return parseBlocks(String(JSON.parse(raw).choices?.[0]?.message?.content ?? ""));
+        return read(String(JSON.parse(raw).choices?.[0]?.message?.content ?? ""));
       } catch (e) {
         console.error(`Unusable reply (${model}): ${e.message}: ${raw.slice(0, 300)}`);
         if (++failed < 3) continue;
@@ -143,23 +208,9 @@ async function translate(input, gone) {
   const key = createHash("sha256").update(JSON.stringify([options, CONFIG.model, image])).digest("hex");
   if (!fresh && cache.has(key)) return { blocks: cache.get(key), cached: true };
 
-  const prompt = buildPrompt(options);
-  const models = [CONFIG.model, CONFIG.fallback].filter(Boolean);
-  let failure;
-  for (const model of models) {
-    try {
-      const blocks = await withSlot(() => {
-        if (gone()) throw new HttpError(499, "Cancelled.");
-        return askModel(model, prompt, image);
-      });
-      remember(key, blocks);
-      return { blocks, cached: false };
-    } catch (e) {
-      console.error(`Model ${model} failed: ${e.message}`);
-      failure = e;
-    }
-  }
-  throw failure instanceof HttpError ? failure : new HttpError(502, "The model did not give a usable answer. Try again.");
+  const blocks = await enqueue(options, image, gone);
+  remember(key, blocks);
+  return { blocks, cached: false };
 }
 
 /* ---------- HTTP ---------- */
@@ -213,7 +264,7 @@ http.createServer(async (req, res) => {
       if (path === "/healthz") return send(res, 200, { ok: true });
       if (path === "/api/config") {
         return send(res, 200, { needsPassword: !!CONFIG.password, ready: !!CONFIG.apiKey && (!!CONFIG.password || CONFIG.allowPublic),
-          languages: LANGUAGES, sources: SOURCES, concurrency: CONFIG.concurrency });
+          languages: LANGUAGES, sources: SOURCES, concurrency: Math.max(CONFIG.concurrency, CONFIG.batch) });
       }
       if (Object.hasOwn(STATIC, path)) {
         const [file, type] = STATIC[path];

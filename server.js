@@ -15,6 +15,14 @@ const CONFIG = {
   perHour: Number(env.PAGES_PER_HOUR) || 200,
   batch: Math.max(1, Number(env.PAGES_PER_REQUEST) || 5),
 };
+// True when AI_BASE_URL is your own FastAPI server (directly or through a tunnel).
+const LOCAL_API = (() => {
+  try {
+    const host = new URL(CONFIG.baseUrl).hostname;
+    return host === "localhost" || host === "127.0.0.1" || host.endsWith(".trycloudflare.com");
+  } catch { return false; }
+})();
+if (LOCAL_API) CONFIG.concurrency = 1; // FastAPI handles one page at a time
 const LANGUAGES = ["English", "Arabic", "French", "Spanish", "German", "Italian", "Portuguese", "Russian", "Turkish",
   "Indonesian", "Vietnamese", "Thai", "Hindi", "Japanese", "Korean", "Simplified Chinese", "Traditional Chinese"];
 const SOURCES = ["Auto", "Japanese", "Korean", "Chinese", "English"];
@@ -93,6 +101,75 @@ function readPages(text, count) {
   }
   if (out.every((b) => b === null)) throw new Error("no usable pages in reply");
   return out;
+}
+
+/* ---------- local FastAPI server ---------- */
+function dataUrlToBlob(dataUrl) {
+  const match = /^data:(image\/(jpeg|png|webp));base64,(.+)$/s.exec(dataUrl);
+  if (!match) throw new HttpError(400, "Send a JPG, PNG or WEBP image.");
+  const [, mime, ext, data] = match;
+  return {
+    blob: new Blob([Buffer.from(data, "base64")], { type: mime }),
+    filename: `page.${ext === "jpeg" ? "jpg" : ext}`,
+  };
+}
+
+// FastAPI gives pixel boxes [left, top, right, bottom]; the UI needs 0-1000 values.
+function fromFastApi(data) {
+  const list = data?.blocks; // <-- KEY: change "blocks" if your API uses another name
+  if (!Array.isArray(list)) throw new HttpError(502, `Local API reply has no block list. Keys: ${Object.keys(data || {}).join(", ")}`);
+  const { width, height } = data;
+  return list.map((k) => {
+    const box = k.text_box; // <-- KEY: box that covers the original lettering
+    if (!box) return k;     // already in left/top/right/bottom form (0-1000)
+    if (!(width > 0 && height > 0)) {
+      throw new HttpError(502, "Local API must also return the image width and height (see the main.py change).");
+    }
+    return {
+      left: Math.round((box[0] / width) * 1000), top: Math.round((box[1] / height) * 1000),
+      right: Math.round((box[2] / width) * 1000), bottom: Math.round((box[3] / height) * 1000),
+      original: k.original,       // <-- KEY: original text
+      translation: k.translation, // <-- KEY: translated text
+    };
+  });
+}
+
+async function callLocalMangaApi(imageDataUrl, { language, source, notes }) {
+  const { blob, filename } = dataUrlToBlob(imageDataUrl);
+  const form = new FormData();
+  form.append("file", blob, filename);
+  form.append("language", language);
+  form.append("source", source);
+  form.append("notes", notes);
+
+  // Your FastAPI route reads names from the "glossary" query parameter (Japanese=English,...).
+  const url = new URL(`${CONFIG.baseUrl}/translate-manga`);
+  const glossary = notes.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.includes("=")).join(",");
+  if (glossary) url.searchParams.set("glossary", glossary);
+
+  let res, raw;
+  try {
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "x-api-key": CONFIG.apiKey }, // fetch sets the multipart Content-Type itself
+      body: form,
+      signal: AbortSignal.timeout(120_000),
+    });
+    raw = await res.text();
+  } catch (e) {
+    console.error(`Local API request failed: ${e.message} ${e.cause?.message || ""}`);
+    throw new HttpError(502, e.name === "TimeoutError"
+      ? "Local API took longer than 120 seconds."
+      : "Could not reach the local API. Check that FastAPI and the tunnel are running and AI_BASE_URL is current.");
+  }
+  if (!res.ok) {
+    console.error(`Local API ${res.status}: ${raw.slice(0, 500)}`);
+    throw new HttpError(502, `Local API error ${res.status}: ${raw.slice(0, 300)}`);
+  }
+  let data;
+  try { data = JSON.parse(raw); }
+  catch { throw new HttpError(502, `Local API sent non-JSON (${res.status}): ${raw.slice(0, 300)}`); }
+  return fromFastApi(data);
 }
 
 /* ---------- batching: several pages share one AI request ---------- */
@@ -204,11 +281,20 @@ async function translate(input, gone) {
   const { image, language = "English", source = "Auto", notes = "", fresh = false } = input;
   if (typeof image !== "string" || !/^data:image\/(jpeg|png|webp);base64,/.test(image)) throw new HttpError(400, "Send a JPG, PNG or WEBP image.");
   if (!LANGUAGES.includes(language) || !SOURCES.includes(source)) throw new HttpError(400, "Unknown language.");
+  // Your FastAPI code only does Japanese to English. Remove this line if yours does more.
+  if (LOCAL_API && (language !== "English" || !["Auto", "Japanese"].includes(source))) {
+    throw new HttpError(400, "The local API only translates Japanese to English.");
+  }
   const options = { language, source, notes: String(notes).slice(0, 2000) };
-  const key = createHash("sha256").update(JSON.stringify([options, CONFIG.model, image])).digest("hex");
+  const key = createHash("sha256").update(JSON.stringify([options, LOCAL_API ? CONFIG.baseUrl : CONFIG.model, image])).digest("hex");
   if (!fresh && cache.has(key)) return { blocks: cache.get(key), cached: true };
 
-  const blocks = await enqueue(options, image, gone);
+  const blocks = LOCAL_API
+    ? cleanBlocks(await withSlot(() => {
+        if (gone()) throw new HttpError(499, "Cancelled.");
+        return callLocalMangaApi(image, options);
+      }))
+    : await enqueue(options, image, gone);
   remember(key, blocks);
   return { blocks, cached: false };
 }
@@ -264,7 +350,7 @@ http.createServer(async (req, res) => {
       if (path === "/healthz") return send(res, 200, { ok: true });
       if (path === "/api/config") {
         return send(res, 200, { needsPassword: !!CONFIG.password, ready: !!CONFIG.apiKey && (!!CONFIG.password || CONFIG.allowPublic),
-          languages: LANGUAGES, sources: SOURCES, concurrency: Math.max(CONFIG.concurrency, CONFIG.batch) });
+          languages: LANGUAGES, sources: SOURCES, concurrency: LOCAL_API ? 1 : Math.max(CONFIG.concurrency, CONFIG.batch) });
       }
       if (Object.hasOwn(STATIC, path)) {
         const [file, type] = STATIC[path];

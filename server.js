@@ -17,10 +17,21 @@ const CONFIG = {
 };
 // True when AI_BASE_URL is your own FastAPI server (directly or through a tunnel).
 const LOCAL_API = (() => {
+  // Set AI_PROVIDER=fastapi for a custom Colab tunnel hostname.
+  if (["fastapi", "local"].includes((env.AI_PROVIDER || "").toLowerCase())) {
+    return true;
+  }
   try {
-    const host = new URL(CONFIG.baseUrl).hostname;
-    return host === "localhost" || host === "127.0.0.1" || host.endsWith(".trycloudflare.com");
-  } catch { return false; }
+    const host = new URL(CONFIG.baseUrl).hostname.toLowerCase();
+    return host === "localhost"
+      || host === "127.0.0.1"
+      || host.endsWith(".trycloudflare.com")
+      || host.endsWith(".ngrok-free.app")
+      || host.endsWith(".ngrok.io")
+      || host.endsWith(".loca.lt");
+  } catch {
+    return false;
+  }
 })();
 if (LOCAL_API) CONFIG.concurrency = 1; // FastAPI handles one page at a time
 const LANGUAGES = ["English", "Arabic", "French", "Spanish", "German", "Italian", "Portuguese", "Russian", "Turkish",
@@ -116,20 +127,38 @@ function dataUrlToBlob(dataUrl) {
 
 // FastAPI gives pixel boxes [left, top, right, bottom]; the UI needs 0-1000 values.
 function fromFastApi(data) {
-  const list = data?.blocks; // <-- KEY: change "blocks" if your API uses another name
-  if (!Array.isArray(list)) throw new HttpError(502, `Local API reply has no block list. Keys: ${Object.keys(data || {}).join(", ")}`);
-  const { width, height } = data;
-  return list.map((k) => {
-    const box = k.text_box; // <-- KEY: box that covers the original lettering
-    if (!box) return k;     // already in left/top/right/bottom form (0-1000)
-    if (!(width > 0 && height > 0)) {
-      throw new HttpError(502, "Local API must also return the image width and height (see the main.py change).");
+  // main_t4.py returns pixel-coordinate text_box values and image dimensions.
+  const list = data?.blocks;
+  if (!Array.isArray(list)) {
+    throw new HttpError(
+      502,
+      `FastAPI reply has no block list. Keys: ${Object.keys(data || {}).join(", ")}`
+    );
+  }
+
+  const width = Number(data.width);
+  const height = Number(data.height);
+
+  if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)) {
+    throw new HttpError(502, "FastAPI must return valid image width and height.");
+  }
+
+  return list.map((block, index) => {
+    const box = block?.text_box;
+    if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite)) {
+      throw new HttpError(502, `FastAPI returned an invalid text_box for block ${index + 1}.`);
     }
+
+    const [left, top, right, bottom] = box;
     return {
-      left: Math.round((box[0] / width) * 1000), top: Math.round((box[1] / height) * 1000),
-      right: Math.round((box[2] / width) * 1000), bottom: Math.round((box[3] / height) * 1000),
-      original: k.original,       // <-- KEY: original text
-      translation: k.translation, // <-- KEY: translated text
+      left: Math.round((left / width) * 1000),
+      top: Math.round((top / height) * 1000),
+      right: Math.round((right / width) * 1000),
+      bottom: Math.round((bottom / height) * 1000),
+      original: String(block.original || ""),
+      translation: String(block.translation || ""),
+      background: "#ffffff",
+      color: "#000000",
     };
   });
 }
@@ -137,14 +166,17 @@ function fromFastApi(data) {
 async function callLocalMangaApi(imageDataUrl, { language, source, notes }) {
   const { blob, filename } = dataUrlToBlob(imageDataUrl);
   const form = new FormData();
-  form.append("file", blob, filename);
-  form.append("language", language);
-  form.append("source", source);
-  form.append("notes", notes);
 
-  // Your FastAPI route reads names from the "glossary" query parameter (Japanese=English,...).
+  // main_t4.py accepts one multipart field named "file".
+  // Its glossary is a query parameter: Japanese=English,Japanese=English.
+  form.append("file", blob, filename);
+
   const url = new URL(`${CONFIG.baseUrl}/translate-manga`);
-  const glossary = notes.split(/[,\n]/).map((s) => s.trim()).filter((s) => s.includes("=")).join(",");
+  const glossary = String(notes || "")
+    .split(/[,\n]/)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.includes("="))
+    .join(",");
   if (glossary) url.searchParams.set("glossary", glossary);
 
   let res, raw;
@@ -153,22 +185,22 @@ async function callLocalMangaApi(imageDataUrl, { language, source, notes }) {
       method: "POST",
       headers: { "x-api-key": CONFIG.apiKey }, // fetch sets the multipart Content-Type itself
       body: form,
-      signal: AbortSignal.timeout(120_000),
+      signal: AbortSignal.timeout(300_000),
     });
     raw = await res.text();
   } catch (e) {
-    console.error(`Local API request failed: ${e.message} ${e.cause?.message || ""}`);
+    console.error(`FastAPI request failed: ${e.message} ${e.cause?.message || ""}`);
     throw new HttpError(502, e.name === "TimeoutError"
-      ? "Local API took longer than 120 seconds."
-      : "Could not reach the local API. Check that FastAPI and the tunnel are running and AI_BASE_URL is current.");
+      ? "FastAPI took longer than 300 seconds. Check the Colab runtime and model inference."
+      : "Could not reach FastAPI. Check that the Colab server and tunnel are running and AI_BASE_URL is current.");
   }
   if (!res.ok) {
-    console.error(`Local API ${res.status}: ${raw.slice(0, 500)}`);
-    throw new HttpError(502, `Local API error ${res.status}: ${raw.slice(0, 300)}`);
+    console.error(`FastAPI ${res.status}: ${raw.slice(0, 500)}`);
+    throw new HttpError(502, `FastAPI error ${res.status}: ${raw.slice(0, 300)}`);
   }
   let data;
   try { data = JSON.parse(raw); }
-  catch { throw new HttpError(502, `Local API sent non-JSON (${res.status}): ${raw.slice(0, 300)}`); }
+  catch { throw new HttpError(502, `FastAPI sent non-JSON (${res.status}): ${raw.slice(0, 300)}`); }
   return fromFastApi(data);
 }
 
